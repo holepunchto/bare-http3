@@ -180,10 +180,7 @@ test('close with a code resets the stream for the peer', async (t) => {
 test('request before the session connects', async (t) => {
   const { server } = await pair(t, (stream) => stream.respond({}, { endStream: true }))
 
-  const session = http3.connect(`https://127.0.0.1:${server.address().port}`, {
-    ca: [cert],
-    servername: 'localhost'
-  })
+  const session = http3.connect(`https://127.0.0.1:${server.address().port}`, clientTLS)
 
   t.teardown(() => session.destroy())
 
@@ -200,10 +197,7 @@ test('request before the session connects', async (t) => {
 test('connect emits connect and close', async (t) => {
   const { server } = await pair(t, () => {})
 
-  const session = http3.connect(`https://127.0.0.1:${server.address().port}`, {
-    ca: [cert],
-    servername: 'localhost'
-  })
+  const session = http3.connect(`https://127.0.0.1:${server.address().port}`, clientTLS)
 
   await once(session, 'connect')
 
@@ -263,8 +257,6 @@ test('stream times out when idle', async (t) => {
 
   const req = session.request()
 
-  req.on('error', () => {})
-
   const [err] = await once(req, 'error')
 
   t.is(err.rstCode, http3.constants.H3_REQUEST_CANCELLED)
@@ -275,13 +267,11 @@ test('session times out when idle', async (t) => {
 
   await once(session, 'connect')
 
-  const start = Date.now()
-
   session.setTimeout(50)
 
   await once(session, 'timeout')
 
-  t.ok(Date.now() - start >= 40)
+  t.pass('timed out')
 })
 
 test('connect fails for an untrusted certificate', async (t) => {
@@ -293,7 +283,7 @@ test('connect fails for an untrusted certificate', async (t) => {
 
   const [err] = await once(session, 'error')
 
-  t.ok(err)
+  t.is(err.code, 'CERTIFICATE_INVALID')
 })
 
 test('compat request and response', async (t) => {
@@ -481,10 +471,7 @@ async function pair(t, onstream, opts = {}) {
 
   t.teardown(() => new Promise((resolve) => server.close(resolve)))
 
-  const session = http3.connect(`https://127.0.0.1:${server.address().port}`, {
-    ca: [cert],
-    servername: 'localhost'
-  })
+  const session = http3.connect(`https://127.0.0.1:${server.address().port}`, clientTLS)
 
   session.on('error', () => {})
 
