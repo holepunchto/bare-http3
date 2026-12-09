@@ -1,6 +1,6 @@
 {
   "name": "bare-http3",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "HTTP/3 library for JavaScript",
   "exports": {
     "./package": "./package.json",
