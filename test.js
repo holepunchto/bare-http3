@@ -231,6 +231,59 @@ test('server close sends goaway', async (t) => {
   t.exception(() => session.request(), /INVALID_STATE/)
 })
 
+test('remote settings', async (t) => {
+  const { session } = await pair(t, () => {}, { application: { qpackBlockedStreams: 7 } })
+
+  const [settings] = await once(session, 'remoteSettings')
+
+  t.is(settings.qpackBlockedStreams, 7n)
+  t.is(session.remoteSettings, settings)
+})
+
+test('server sees the priority of the request', async (t) => {
+  t.plan(1)
+
+  const { session } = await pair(t, (stream) => {
+    t.alike(stream.priority, { level: 'low', incremental: true })
+
+    stream.respond({ ':status': 204 }, { endStream: true })
+  })
+
+  const req = session.request({}, { endStream: true })
+
+  req.setPriority({ level: 'low', incremental: true })
+
+  await once(req, 'response')
+})
+
+test('stream times out when idle', async (t) => {
+  const { session } = await pair(t, (stream) => {
+    stream.setTimeout(50, () => stream.close(http3.constants.H3_REQUEST_CANCELLED))
+  })
+
+  const req = session.request()
+
+  req.on('error', () => {})
+
+  const [err] = await once(req, 'error')
+
+  t.is(err.rstCode, http3.constants.H3_REQUEST_CANCELLED)
+})
+
+test('session times out when idle', async (t) => {
+  const { session } = await pair(t, () => {})
+
+  await once(session, 'connect')
+
+  const start = Date.now()
+
+  session.setTimeout(50)
+
+  await once(session, 'timeout')
+
+  t.ok(Date.now() - start >= 40)
+})
+
 test('connect fails for an untrusted certificate', async (t) => {
   const { server } = await pair(t, () => {})
 
@@ -340,6 +393,65 @@ test('compat request fails when the server resets the stream', async (t) => {
   t.is(err.rstCode, http3.constants.H3_REQUEST_REJECTED)
 })
 
+test('compat destroying a sent request cancels the response', async (t) => {
+  t.plan(1)
+
+  const { url, agent } = await compat(t, (req, res) => {
+    res.writeHead(200)
+    res.write('partial')
+
+    res.stream.on('error', (err) => t.is(err.rstCode, http3.constants.H3_REQUEST_CANCELLED))
+  })
+
+  const req = http3.get(url, { agent, ...clientTLS })
+
+  req.on('error', () => {})
+  req.end()
+
+  await once(req, 'response')
+
+  req.destroy()
+})
+
+test('compat request closes with its response', async (t) => {
+  const { url, agent } = await compat(t, (req, res) => res.end('done'))
+
+  const req = http3.get(url, { agent, ...clientTLS })
+
+  const [res] = await once(req, 'response')
+
+  t.is((await collect(res)).toString(), 'done')
+
+  await once(req, 'close')
+
+  t.ok(req.destroyed)
+})
+
+test('compat agent keeps sessions apart by TLS options', (t) => {
+  const agent = new http3.Agent()
+  const ca = Buffer.from(cert)
+
+  const name = agent.getName({ host: 'a', port: 1, ca: [ca] })
+
+  t.is(agent.getName({ host: 'a', port: 1, ca: [ca] }), name)
+  t.not(agent.getName({ host: 'a', port: 1, ca: [Buffer.from(cert)] }), name)
+  t.not(agent.getName({ host: 'a', port: 1, ca: [ca], rejectUnauthorized: false }), name)
+})
+
+test('compat request times out', async (t) => {
+  const { url, agent } = await compat(t, () => {})
+
+  const req = http3.get(url, { agent, ...clientTLS, timeout: 50 })
+
+  req.on('error', () => {})
+
+  await once(req, 'timeout')
+
+  req.destroy()
+
+  t.pass()
+})
+
 test('compat request refuses other protocols', (t) => {
   t.exception(() => http3.request('http://localhost/'), /INVALID_ARGUMENT/)
 })
@@ -360,8 +472,8 @@ async function compat(t, onrequest) {
 
 const clientTLS = { ca: [cert], servername: 'localhost' }
 
-async function pair(t, onstream) {
-  const server = http3.createServer({ cert, key })
+async function pair(t, onstream, opts = {}) {
+  const server = http3.createServer({ cert, key, ...opts })
 
   server.on('stream', onstream)
 

@@ -1,6 +1,8 @@
 import EventEmitter from 'bare-events'
 import { Duplex, DuplexEvents, Readable, Writable } from 'bare-stream'
 import {
+  QUICApplicationOptions,
+  QUICApplicationSettings,
   QUICConnectOptions,
   QUICCredential,
   QUICHeaders,
@@ -8,12 +10,22 @@ import {
   QUICIncomingHeaders,
   QUICListenOptions,
   QUICSession,
-  QUICSocketAddress
+  QUICSocketAddress,
+  QUICStreamPriority
 } from 'bare-quic'
 import constants from './lib/constants'
 import HTTP3Error from './lib/errors'
 
 export { constants, HTTP3Error, HTTP3Error as errors }
+
+/** The methods a request may use, for compatibility with `node:http`. */
+export const METHODS: string[]
+
+/** The reason phrases of status codes, for compatibility with `node:http`. */
+export const STATUS_CODES: Record<number, string>
+
+/** The HTTP/3 settings of a peer. */
+export type HTTP3Settings = QUICApplicationSettings
 
 /**
  * Headers to send. Names are lowercased, numbers are sent as strings, and arrays send a header once
@@ -45,6 +57,8 @@ export interface HTTP3StreamEvents extends DuplexEvents {
   trailers: [trailers: HTTP3IncomingHeaders]
   /** Emitted once the body is sent when `waitForTrailers` was set. Call `sendTrailers()` then. */
   wantTrailers: []
+  /** Emitted when the stream was idle for the time set with `setTimeout()`. */
+  timeout: []
 }
 
 /**
@@ -65,6 +79,20 @@ export interface HTTP3Stream<M extends HTTP3StreamEvents = HTTP3StreamEvents> ex
   readonly sentTrailers: HTTP3Headers | undefined
   /** The error code the stream was reset with, by either side, or `undefined`. */
   readonly rstCode: bigint | undefined
+  /**
+   * The priority of the stream. On servers, this is the priority the client asked for, unless the
+   * server set one.
+   */
+  readonly priority: Required<QUICStreamPriority>
+
+  /** Change the priority of the stream. Clients send it to the server. */
+  setPriority(priority: QUICStreamPriority): void
+
+  /**
+   * Emit `'timeout'` once the stream has sent and received nothing for `ms` milliseconds, or never
+   * if `ms` is `0`. The stream is not closed by it. The timer does not keep the process alive.
+   */
+  setTimeout(ms: number, ontimeout?: () => void): this
 
   /**
    * Send the response headers. `:status` defaults to `200`, and must be at least `200`. Only servers
@@ -101,6 +129,10 @@ export interface HTTP3SessionEvents {
    * cannot send more requests after it.
    */
   goaway: [id: bigint]
+  /** Emitted with the HTTP/3 settings of the peer, once they arrive. */
+  remoteSettings: [settings: HTTP3Settings]
+  /** Emitted when the session was idle for the time set with `setTimeout()`. */
+  timeout: []
   error: [err: Error]
   close: []
 }
@@ -118,6 +150,17 @@ export interface HTTP3Session extends EventEmitter<HTTP3SessionEvents> {
   readonly alpnProtocol: string | undefined
   /** The underlying QUIC session, or `null` until a client session has one. */
   readonly quic: QUICSession | null
+  /** The HTTP/3 settings sent to the peer, or `undefined` until a client session connects. */
+  readonly localSettings: Required<QUICApplicationOptions> | undefined
+  /** The HTTP/3 settings of the peer, or `undefined` until they arrive. */
+  readonly remoteSettings: HTTP3Settings | undefined
+
+  /**
+   * Emit `'timeout'` once no stream of the session has sent or received anything for `ms`
+   * milliseconds, or never if `ms` is `0`. The session is not closed by it. The timer does not keep
+   * the process alive.
+   */
+  setTimeout(ms: number, ontimeout?: () => void): this
 
   /**
    * Send a request. `:method` defaults to `GET`, `:scheme` to `https`, `:authority` to the authority
@@ -239,6 +282,9 @@ export interface HTTP3IncomingMessage extends Readable {
   readonly httpVersionMinor: 0
   /** Whether the whole message arrived. */
   readonly complete: boolean
+
+  /** Like `setTimeout()` of the stream that carries the message. */
+  setTimeout(ms: number, ontimeout?: () => void): this
 }
 
 export class HTTP3IncomingMessage {}
@@ -264,6 +310,12 @@ export interface HTTP3OutgoingMessage extends Writable {
 
   /** Send the headers now, ahead of the body. */
   flushHeaders(): void
+
+  /**
+   * Like `setTimeout()` of the stream that carries the message, which applies once there is one.
+   * The `'timeout'` event of the stream is emitted on the message too.
+   */
+  setTimeout(ms: number, ontimeout?: () => void): this
 }
 
 export interface HTTP3ServerResponse extends HTTP3OutgoingMessage {
@@ -297,6 +349,8 @@ export interface HTTP3ClientRequestEvents {
   information: [info: { statusCode: number; headers: HTTP3IncomingHeaders }]
   /** Emitted when the request fails before there is a response. */
   error: [err: Error]
+  /** Emitted when the stream of the request was idle for the time of `setTimeout()`. */
+  timeout: []
 }
 
 /** Options for `request()`. The options of `connect()` are also accepted. */
@@ -321,11 +375,14 @@ export interface HTTP3RequestOptions extends HTTP3ConnectOptions {
    * `globalAgent`.
    */
   agent?: HTTP3Agent | false
+  /** Calls `setTimeout()` with it. Defaults to the `timeout` of the agent. */
+  timeout?: number
 }
 
 /**
  * A request sent by a client, with the API of `node:http`. The request body is written to it. The
- * headers are sent with the first write, `flushHeaders()` or `end()`.
+ * headers are sent with the first write, `flushHeaders()` or `end()`. The request closes with its
+ * response, and destroying it before the response is complete cancels the request.
  */
 export interface HTTP3ClientRequest extends HTTP3OutgoingMessage {
   readonly method: string
@@ -350,14 +407,20 @@ export interface HTTP3AgentOptions extends HTTP3ConnectOptions {
    * idle session does not keep the process alive. Defaults to `false`.
    */
   keepAlive?: boolean
+  /** The timeout of requests that set none, in milliseconds. */
+  timeout?: number
 }
 
-/** Pools one session per host, port and server name for the requests that use it. */
+/**
+ * Pools one session per host, port, server name and TLS options for the requests that use it.
+ * Credentials count as the same only if they are the same buffers.
+ */
 export interface HTTP3Agent {
   readonly keepAlive: boolean
+  readonly timeout: number | undefined
 
   /** The name of the session for `opts`. */
-  getName(opts?: { host?: string; port?: number; servername?: string }): string
+  getName(opts?: HTTP3RequestOptions): string
 
   /** Close every session of the agent at once. */
   destroy(): void
@@ -375,10 +438,7 @@ export { HTTP3Agent as Agent }
 /** The agent that requests use by default, with `keepAlive` set. */
 export const globalAgent: HTTP3Agent
 
-/**
- * Send a request to `url`, an `https:` URL. The options override the parts of the URL. The TLS
- * options of the first request to an authority apply to the session that later requests share.
- */
+/** Send a request to `url`, an `https:` URL. The options override the parts of the URL. */
 export function request(
   url: string | URL,
   opts?: HTTP3RequestOptions,

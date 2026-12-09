@@ -24,6 +24,10 @@ exports.HTTP3Error = HTTP3Error
 exports.constants = constants
 exports.errors = HTTP3Error
 
+// For Node.js compatibility
+exports.METHODS = Object.values(constants.method)
+exports.STATUS_CODES = constants.status
+
 exports.connect = require('./lib/connect')
 
 exports.createServer = function createServer(opts, onrequest) {
